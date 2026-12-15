@@ -1,0 +1,38 @@
+name: Update indotv.m3u
+
+on:
+  schedule:
+    # Runs once daily at 03:17 UTC (avoids midnight queue spikes)
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-playlist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch and validate M3U streams
+        run: python check_m3u.py
+
+      - name: Commit and push if indotv.m3u changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add indotv.m3u
+          if git diff --staged --quiet; then
+            echo "No changes to indotv.m3u"
+          else
+            git commit -m "chore: update indotv.m3u (HTTP 200 streams)"
+            git push
+          fi
