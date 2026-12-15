@@ -1,5 +1,4 @@
 import os
-import re
 import sys
 import urllib.error
 import urllib.request
@@ -9,6 +8,7 @@ SOURCE_URL = "https://github.com/iptv-org/iptv/raw/refs/heads/master/streams/id.
 OUTPUT_FILE = "indotv.m3u"
 TIMEOUT_SECONDS = 10
 MAX_WORKERS = 16
+MAX_READ_BYTES = 65536
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -35,7 +35,6 @@ def parse_m3u(content: str):
             continue
 
         if line.startswith("#EXTINF"):
-            # Flush incomplete previous entry if a new #EXTINF starts
             current_extinf = line
             current_opts = []
             referrer = None
@@ -56,12 +55,10 @@ def parse_m3u(content: str):
             continue
 
         if line.startswith("#"):
-            # Preserve any other comment/tag lines attached to the entry
             if current_extinf is not None:
                 current_opts.append(line)
             continue
 
-        # Stream URL line
         if line.startswith(("http://", "https://")) and current_extinf is not None:
             entries.append(
                 {
@@ -80,30 +77,78 @@ def parse_m3u(content: str):
     return header, entries
 
 
+def _looks_like_hls(url: str, content_type: str) -> bool:
+    clean_url = url.split("?", 1)[0].lower()
+    ct = (content_type or "").lower()
+    return (
+        clean_url.endswith(".m3u8")
+        or "mpegurl" in ct
+        or "x-mpegurl" in ct
+        or "vnd.apple.mpegurl" in ct
+    )
+
+
+def _is_valid_m3u8_body(sample: str) -> bool:
+    text = sample.lstrip("\ufeff").strip()
+    if not text:
+        return False
+    lowered = text.lower()
+    if lowered.startswith(("<!doctype html", "<html", "<head", "<body", "<?xml")):
+        return False
+    has_header = "#extm3u" in lowered
+    has_hls_tag = any(
+        tag in lowered
+        for tag in (
+            "#ext-x-stream-inf",
+            "#ext-x-targetduration",
+            "#ext-x-media-sequence",
+            "#ext-x-version",
+            "#extinf",
+        )
+    )
+    return has_header or has_hls_tag
+
+
 def check_url(entry: dict) -> bool:
     headers = {"User-Agent": entry["user_agent"]}
     if entry["referrer"]:
         headers["Referer"] = entry["referrer"]
 
-    # Try HEAD first; some HLS/origin servers reject HEAD (405/403), so fall back to GET
-    for method in ("HEAD", "GET"):
-        req = urllib.request.Request(entry["url"], headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
-                status = getattr(resp, "status", None) or resp.getcode()
-                if status == 200:
-                    return True
-                if method == "HEAD" and status in (403, 405):
+    url = entry["url"]
+
+    if not _looks_like_hls(url, ""):
+        for method in ("HEAD", "GET"):
+            req = urllib.request.Request(url, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+                    status = getattr(resp, "status", None) or resp.getcode()
+                    if status == 200:
+                        ct = resp.headers.get("Content-Type", "")
+                        if not _looks_like_hls(url, ct):
+                            return True
+                        body = resp.read(MAX_READ_BYTES).decode("utf-8", errors="replace")
+                        return _is_valid_m3u8_body(body)
+                    if method == "HEAD" and status in (403, 405):
+                        continue
+                    return False
+            except urllib.error.HTTPError as exc:
+                if method == "HEAD" and exc.code in (403, 405):
                     continue
                 return False
-        except urllib.error.HTTPError as exc:
-            if method == "HEAD" and exc.code in (403, 405):
-                continue
-            return False
-        except (urllib.error.URLError, TimeoutError, OSError):
-            return False
+            except (urllib.error.URLError, TimeoutError, OSError):
+                return False
+        return False
 
-    return False
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+            status = getattr(resp, "status", None) or resp.getcode()
+            if status != 200:
+                return False
+            body = resp.read(MAX_READ_BYTES).decode("utf-8", errors="replace")
+            return _is_valid_m3u8_body(body)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
 
 
 def fetch_source(url: str) -> str:
@@ -148,12 +193,16 @@ def main() -> int:
             out_lines.extend(entry["opts"])
             out_lines.append(entry["url"])
 
+    if alive_count == 0:
+        print("Zero valid streams found; refusing to overwrite output.", file=sys.stderr)
+        return 1
+
     tmp_file = f"{OUTPUT_FILE}.tmp"
     with open(tmp_file, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(out_lines) + "\n")
 
     os.replace(tmp_file, OUTPUT_FILE)
-    print(f"Checked {len(entries)} streams -> {alive_count} returned HTTP 200. Wrote {OUTPUT_FILE}.")
+    print(f"Checked {len(entries)} streams -> {alive_count} valid streams. Wrote {OUTPUT_FILE}.")
     return 0
 
 
