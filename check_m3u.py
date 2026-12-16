@@ -1,3 +1,5 @@
+import csv
+import io
 import math
 import os
 import re
@@ -8,6 +10,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 SOURCE_URL = "https://github.com/iptv-org/iptv/raw/refs/heads/master/streams/id.m3u"
+LOGOS_URL = "https://raw.githubusercontent.com/iptv-org/database/refs/heads/master/data/logos.csv"
 OUTPUT_FILE = "indotv.m3u"
 TIMEOUT_SECONDS = 10
 MAX_WORKERS = 16
@@ -77,6 +80,62 @@ def parse_m3u(content: str):
             user_agent = DEFAULT_USER_AGENT
 
     return header, entries
+
+
+def parse_logos(content: str) -> dict[str, str]:
+    reader = csv.DictReader(io.StringIO(content.lstrip("\ufeff")), strict=True)
+    required_columns = {"channel", "feed", "in_use", "format", "url"}
+    if not required_columns.issubset(reader.fieldnames or []):
+        raise ValueError("Logo CSV is missing required columns")
+
+    logos = {}
+    ranks = {}
+    format_order = {"PNG": 0, "JPEG": 1, "JPG": 1, "WEBP": 2, "GIF": 3, "SVG": 4}
+    for row in reader:
+        channel = (row.get("channel") or "").strip()
+        feed = (row.get("feed") or "").strip()
+        url = (row.get("url") or "").strip()
+        if not channel or (row.get("in_use") or "").strip().upper() != "TRUE":
+            continue
+        if not url or any(char.isspace() or char in '<>"' for char in url):
+            continue
+        try:
+            parsed_url = urllib.parse.urlsplit(url)
+        except ValueError:
+            continue
+        if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+            continue
+
+        key = f"{channel}@{feed}" if feed else channel
+        rank = (format_order.get((row.get("format") or "").strip().upper(), 5), url)
+        if key not in ranks or rank < ranks[key]:
+            logos[key] = url
+            ranks[key] = rank
+    return logos
+
+
+def add_logo(extinf: str, logos: dict[str, str]) -> str:
+    parts = re.match(r'^(#EXTINF:(?:[^",]|"[^"]*")*),(.*)$', extinf)
+    if not parts:
+        return extinf
+    metadata, name = parts.groups()
+    current_logo = re.search(r'(?<!\S)tvg-logo="([^"]*)"', metadata)
+    if current_logo and current_logo.group(1).strip():
+        return extinf
+    tvg_id = re.search(r'(?<!\S)tvg-id="([^"]*)"', metadata)
+    if not tvg_id:
+        return extinf
+
+    channel_id = tvg_id.group(1).strip()
+    logo = logos.get(channel_id) or logos.get(channel_id.partition("@")[0])
+    if not logo:
+        return extinf
+    attribute = f'tvg-logo="{logo}"'
+    if current_logo:
+        metadata = metadata[:current_logo.start()] + attribute + metadata[current_logo.end():]
+    else:
+        metadata += f" {attribute}"
+    return f"{metadata},{name}"
 
 
 def _looks_like_hls(url: str, content_type: str) -> bool:
@@ -220,13 +279,19 @@ def main() -> int:
                 ok = False
             valid_map[idx] = ok
 
+    try:
+        logos = parse_logos(fetch_source(LOGOS_URL))
+    except (urllib.error.URLError, TimeoutError, OSError, RuntimeError, csv.Error, ValueError) as exc:
+        print(f"Could not load channel logos; continuing without added logos: {exc}", file=sys.stderr)
+        logos = {}
+
     out_lines = [header]
     alive_count = 0
 
     for idx, entry in enumerate(entries):
         if valid_map.get(idx):
             alive_count += 1
-            out_lines.append(entry["extinf"])
+            out_lines.append(add_logo(entry["extinf"], logos))
             out_lines.extend(entry["opts"])
             out_lines.append(entry["url"])
 

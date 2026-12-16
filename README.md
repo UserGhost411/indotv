@@ -2,6 +2,8 @@
 
 indonesian tv playlist from [iptv-org](https://github.com/iptv-org/iptv/blob/master/streams/id.m3u). a script checks the streams and saves the ones that pass to `indotv.m3u`.
 
+channel logos come from [iptv-org's logo list](https://raw.githubusercontent.com/iptv-org/database/refs/heads/master/data/logos.csv). the script adds a matching `tvg-logo` link when it finds one. existing logos stay as they are, and channels without a match still stay in the playlist. it only downloads the csv; your player loads the images.
+
 paste this into your iptv player playlist:
 
 ```text
