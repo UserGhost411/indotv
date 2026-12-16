@@ -4,6 +4,8 @@ indonesian tv playlist from [iptv-org](https://github.com/iptv-org/iptv/blob/mas
 
 channel logos come from [iptv-org's logo list](https://raw.githubusercontent.com/iptv-org/database/refs/heads/master/data/logos.csv). the script adds a matching `tvg-logo` link when it finds one. existing logos stay as they are, and channels without a match still stay in the playlist. it only downloads the csv; your player loads the images.
 
+when a channel needs a referrer or user-agent, the output includes it as inline `#EXTINF` attributes, `#EXTVLCOPT` lines, and `#EXTHTTP` json. different players read different formats. the checker reads all three too, with VLC options taking priority over json, then inline attributes. channels without explicit headers are left alone.
+
 paste this into your iptv player playlist:
 
 ```text

@@ -120,6 +120,11 @@ class LogoUpdateTests(unittest.TestCase):
         '#EXTM3U\n#EXTINF:-1 tvg-id="Channel.id@SD",Channel\n'
         '#EXTVLCOPT:http-referrer=https://example.com/\nhttps://example.com/live.m3u8\n'
     )
+    EXPECTED_WITHOUT_LOGO = (
+        '#EXTM3U\n#EXTINF:-1 tvg-id="Channel.id@SD" http-referrer="https://example.com/",Channel\n'
+        '#EXTVLCOPT:http-referrer=https://example.com/\n'
+        '#EXTHTTP:{"Referer":"https://example.com/"}\nhttps://example.com/live.m3u8\n'
+    )
 
     def run_update(self, logo_response):
         def fetch(url):
@@ -155,12 +160,12 @@ class LogoUpdateTests(unittest.TestCase):
 
     def test_logo_download_failure_does_not_stop_playlist_update(self):
         output, warning = self.run_update(urllib.error.URLError("Unavailable"))
-        self.assertEqual(output, self.SOURCE)
+        self.assertEqual(output, self.EXPECTED_WITHOUT_LOGO)
         self.assertIn("Could not load channel logos", warning)
 
     def test_invalid_logo_csv_does_not_stop_playlist_update(self):
         output, warning = self.run_update("<html>Unavailable</html>")
-        self.assertEqual(output, self.SOURCE)
+        self.assertEqual(output, self.EXPECTED_WITHOUT_LOGO)
         self.assertIn("Could not load channel logos", warning)
 
 

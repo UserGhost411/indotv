@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import math
 import os
 import re
@@ -20,6 +21,104 @@ DEFAULT_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
+EXTINF_RE = re.compile(r'^(#EXTINF:(?:[^",]|"(?:\\.|[^"\\])*")*),(.*)$')
+ATTRIBUTE_RE = re.compile(r'(?<!\S)([\w-]+)=("(?:\\.|[^"\\])*"|[^\s"]+)')
+
+
+def _attribute_value(value: str) -> str:
+    if value.startswith('"'):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value[1:-1]
+    return value
+
+
+def _store_header(headers: dict[str, str], name: str, value) -> None:
+    if not isinstance(value, str) or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name):
+        return
+    if any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in value):
+        return
+    value = value.strip()
+    if not value:
+        return
+    name = {"referer": "Referer", "referrer": "Referer", "user-agent": "User-Agent"}.get(name.lower(), name)
+    for existing in list(headers):
+        if existing.lower() == name.lower() and existing != name:
+            del headers[existing]
+    headers[name] = value
+
+
+def read_http_headers(extinf: str, opts: list[str]) -> dict[str, str]:
+    headers = {}
+    option_names = {"http-referrer": "Referer", "http-user-agent": "User-Agent"}
+    parts = EXTINF_RE.match(extinf)
+    if parts:
+        for attribute in ATTRIBUTE_RE.finditer(parts.group(1)):
+            name = option_names.get(attribute.group(1).lower())
+            if name:
+                _store_header(headers, name, _attribute_value(attribute.group(2)))
+
+    # Keep precedence fixed even when tags appear in a different order.
+    for opt in opts:
+        if opt.startswith("#EXTHTTP:"):
+            try:
+                values = json.loads(opt[len("#EXTHTTP:"):])
+            except ValueError:
+                continue
+            if isinstance(values, dict):
+                for name, value in values.items():
+                    _store_header(headers, name, value)
+    for opt in opts:
+        if opt.startswith("#EXTVLCOPT:"):
+            key, _, value = opt[len("#EXTVLCOPT:"):].partition("=")
+            name = option_names.get(key.strip().lower())
+            if name:
+                _store_header(headers, name, value)
+    return headers
+
+
+def _set_inline_attribute(extinf: str, name: str, value: str) -> str:
+    parts = EXTINF_RE.match(extinf)
+    if not parts:
+        return extinf
+    metadata, title = parts.groups()
+    matches = [match for match in ATTRIBUTE_RE.finditer(metadata) if match.group(1).lower() == name]
+    attribute = f"{name}={json.dumps(value, ensure_ascii=False)}"
+    if matches:
+        for match in reversed(matches[1:]):
+            metadata = metadata[:match.start()] + metadata[match.end():]
+        first = matches[0]
+        metadata = metadata[:first.start()] + attribute + metadata[first.end():]
+    else:
+        metadata += f" {attribute}"
+    return f"{metadata},{title}"
+
+
+def format_entry(entry: dict, logos: dict[str, str]) -> list[str]:
+    extinf = add_logo(entry["extinf"], logos)
+    headers = read_http_headers(entry["extinf"], entry["opts"])
+    if not headers:
+        return [extinf, *entry["opts"], entry["url"]]
+
+    option_names = {"Referer": "http-referrer", "User-Agent": "http-user-agent"}
+    opts = []
+    for opt in entry["opts"]:
+        if opt.startswith("#EXTHTTP:"):
+            continue
+        if opt.startswith("#EXTVLCOPT:"):
+            key = opt[len("#EXTVLCOPT:"):].partition("=")[0].strip().lower()
+            if key in option_names.values():
+                continue
+        opts.append(opt)
+    for name, option in option_names.items():
+        if name in headers:
+            extinf = _set_inline_attribute(extinf, option, headers[name])
+            opts.append(f"#EXTVLCOPT:{option}={headers[name]}")
+    opts.append("#EXTHTTP:" + json.dumps(headers, ensure_ascii=False, separators=(",", ":")))
+    return [extinf, *opts, entry["url"]]
+
+
 def parse_m3u(content: str):
     lines = content.splitlines()
     header = "#EXTM3U"
@@ -27,8 +126,6 @@ def parse_m3u(content: str):
 
     current_extinf = None
     current_opts = []
-    referrer = None
-    user_agent = DEFAULT_USER_AGENT
 
     for raw_line in lines:
         line = raw_line.strip()
@@ -42,21 +139,6 @@ def parse_m3u(content: str):
         if line.startswith("#EXTINF"):
             current_extinf = line
             current_opts = []
-            referrer = None
-            user_agent = DEFAULT_USER_AGENT
-            continue
-
-        if line.startswith("#EXTVLCOPT:"):
-            current_opts.append(line)
-            opt_body = line[len("#EXTVLCOPT:") :]
-            if opt_body.startswith("http-referrer="):
-                val = opt_body[len("http-referrer=") :].strip()
-                if val:
-                    referrer = val
-            elif opt_body.startswith("http-user-agent="):
-                val = opt_body[len("http-user-agent=") :].strip()
-                if val:
-                    user_agent = val
             continue
 
         if line.startswith("#"):
@@ -65,19 +147,19 @@ def parse_m3u(content: str):
             continue
 
         if line.startswith(("http://", "https://")) and current_extinf is not None:
+            headers = read_http_headers(current_extinf, current_opts)
             entries.append(
                 {
                     "extinf": current_extinf,
                     "opts": list(current_opts),
                     "url": line,
-                    "referrer": referrer,
-                    "user_agent": user_agent,
+                    "referrer": headers.get("Referer"),
+                    "user_agent": headers.get("User-Agent", DEFAULT_USER_AGENT),
+                    "headers": headers,
                 }
             )
             current_extinf = None
             current_opts = []
-            referrer = None
-            user_agent = DEFAULT_USER_AGENT
 
     return header, entries
 
@@ -115,27 +197,23 @@ def parse_logos(content: str) -> dict[str, str]:
 
 
 def add_logo(extinf: str, logos: dict[str, str]) -> str:
-    parts = re.match(r'^(#EXTINF:(?:[^",]|"[^"]*")*),(.*)$', extinf)
+    parts = EXTINF_RE.match(extinf)
     if not parts:
         return extinf
-    metadata, name = parts.groups()
-    current_logo = re.search(r'(?<!\S)tvg-logo="([^"]*)"', metadata)
-    if current_logo and current_logo.group(1).strip():
+    attributes = {
+        match.group(1).lower(): _attribute_value(match.group(2))
+        for match in ATTRIBUTE_RE.finditer(parts.group(1))
+    }
+    if attributes.get("tvg-logo", "").strip():
         return extinf
-    tvg_id = re.search(r'(?<!\S)tvg-id="([^"]*)"', metadata)
-    if not tvg_id:
+    if "tvg-id" not in attributes:
         return extinf
 
-    channel_id = tvg_id.group(1).strip()
+    channel_id = attributes["tvg-id"].strip()
     logo = logos.get(channel_id) or logos.get(channel_id.partition("@")[0])
     if not logo:
         return extinf
-    attribute = f'tvg-logo="{logo}"'
-    if current_logo:
-        metadata = metadata[:current_logo.start()] + attribute + metadata[current_logo.end():]
-    else:
-        metadata += f" {attribute}"
-    return f"{metadata},{name}"
+    return _set_inline_attribute(extinf, "tvg-logo", logo)
 
 
 def _looks_like_hls(url: str, content_type: str) -> bool:
@@ -225,6 +303,7 @@ def check_url(entry: dict) -> bool:
     headers = {"User-Agent": entry["user_agent"]}
     if entry["referrer"]:
         headers["Referer"] = entry["referrer"]
+    headers.update(entry.get("headers", {}))
 
     url = entry["url"]
     req = urllib.request.Request(url, headers=headers, method="GET")
@@ -291,9 +370,7 @@ def main() -> int:
     for idx, entry in enumerate(entries):
         if valid_map.get(idx):
             alive_count += 1
-            out_lines.append(add_logo(entry["extinf"], logos))
-            out_lines.extend(entry["opts"])
-            out_lines.append(entry["url"])
+            out_lines.extend(format_entry(entry, logos))
 
     if alive_count == 0:
         print("Zero valid streams found; refusing to overwrite output.", file=sys.stderr)
