@@ -1,6 +1,9 @@
+import math
 import os
+import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -13,7 +16,6 @@ DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
-
 
 def parse_m3u(content: str):
     lines = content.splitlines()
@@ -78,10 +80,10 @@ def parse_m3u(content: str):
 
 
 def _looks_like_hls(url: str, content_type: str) -> bool:
-    clean_url = url.split("?", 1)[0].lower()
+    clean_url = urllib.parse.urlsplit(url).path.lower()
     ct = (content_type or "").lower()
     return (
-        clean_url.endswith(".m3u8")
+        clean_url.endswith((".m3u8", ".m3u"))
         or "mpegurl" in ct
         or "x-mpegurl" in ct
         or "vnd.apple.mpegurl" in ct
@@ -89,24 +91,75 @@ def _looks_like_hls(url: str, content_type: str) -> bool:
 
 
 def _is_valid_m3u8_body(sample: str) -> bool:
-    text = sample.lstrip("\ufeff").strip()
-    if not text:
+    lines = [line.strip() for line in sample.lstrip("\ufeff").splitlines() if line.strip()]
+    if not lines or lines[0] != "#EXTM3U":
         return False
-    lowered = text.lower()
-    if lowered.startswith(("<!doctype html", "<html", "<head", "<body", "<?xml")):
+
+    pending_entry = None
+    has_variant = False
+    has_segment = False
+    has_target_duration = False
+    for line in lines[1:]:
+        if line.startswith("#EXT-X-TARGETDURATION:"):
+            value = line.partition(":")[2]
+            if not value.isascii() or not value.isdigit() or int(value) <= 0:
+                return False
+            has_target_duration = True
+        elif line.startswith("#EXT-X-STREAM-INF:"):
+            attributes = line.partition(":")[2]
+            if not re.search(r"(?:^|,)BANDWIDTH=[1-9][0-9]*(?:,|$)", attributes):
+                return False
+            pending_entry = "variant"
+        elif line.startswith("#EXTINF:"):
+            value, separator, _ = line.partition(":")[2].partition(",")
+            try:
+                duration = float(value)
+            except ValueError:
+                return False
+            if not separator or not math.isfinite(duration) or duration < 0:
+                return False
+            pending_entry = "segment"
+        elif not line.startswith("#"):
+            if any(char.isspace() or char in '<>"' for char in line):
+                return False
+            try:
+                reference = urllib.parse.urlsplit(line)
+            except ValueError:
+                return False
+            if reference.scheme not in ("", "http", "https"):
+                return False
+            if reference.scheme and not reference.netloc:
+                return False
+            if pending_entry == "variant":
+                has_variant = True
+            elif pending_entry == "segment":
+                has_segment = True
+            else:
+                return False
+            pending_entry = None
+
+    if has_variant:
+        return not has_segment and not has_target_duration
+    return has_target_duration and has_segment
+
+
+def _is_valid_media_body(body: bytes, content_type: str) -> bool:
+    sample = body.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if not sample or sample.startswith((b"<", b"{", b"[")):
         return False
-    has_header = "#extm3u" in lowered
-    has_hls_tag = any(
-        tag in lowered
-        for tag in (
-            "#ext-x-stream-inf",
-            "#ext-x-targetduration",
-            "#ext-x-media-sequence",
-            "#ext-x-version",
-            "#extinf",
-        )
-    )
-    return has_header or has_hls_tag
+
+    media_type = content_type.partition(";")[0].strip().lower()
+    if media_type.startswith(("video/", "audio/")) or media_type in (
+        "application/ogg",
+        "application/vnd.ms-asf",
+    ):
+        return True
+
+    if media_type not in ("", "application/octet-stream"):
+        return False
+    is_mpeg_ts = len(body) >= 3 * 188 and all(body[offset] == 0x47 for offset in (0, 188, 376))
+    is_mp4 = len(body) >= 12 and body[4:8] in (b"ftyp", b"styp", b"moof")
+    return is_mpeg_ts or is_mp4 or body.startswith((b"FLV\x01", b"OggS"))
 
 
 def check_url(entry: dict) -> bool:
@@ -115,38 +168,22 @@ def check_url(entry: dict) -> bool:
         headers["Referer"] = entry["referrer"]
 
     url = entry["url"]
-
-    if not _looks_like_hls(url, ""):
-        for method in ("HEAD", "GET"):
-            req = urllib.request.Request(url, headers=headers, method=method)
-            try:
-                with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
-                    status = getattr(resp, "status", None) or resp.getcode()
-                    if status == 200:
-                        ct = resp.headers.get("Content-Type", "")
-                        if not _looks_like_hls(url, ct):
-                            return True
-                        body = resp.read(MAX_READ_BYTES).decode("utf-8", errors="replace")
-                        return _is_valid_m3u8_body(body)
-                    if method == "HEAD" and status in (403, 405):
-                        continue
-                    return False
-            except urllib.error.HTTPError as exc:
-                if method == "HEAD" and exc.code in (403, 405):
-                    continue
-                return False
-            except (urllib.error.URLError, TimeoutError, OSError):
-                return False
-        return False
-
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
             status = getattr(resp, "status", None) or resp.getcode()
             if status != 200:
                 return False
-            body = resp.read(MAX_READ_BYTES).decode("utf-8", errors="replace")
-            return _is_valid_m3u8_body(body)
+            content_type = resp.headers.get("Content-Type", "")
+            body = resp.read(MAX_READ_BYTES)
+            text = body.decode("utf-8", errors="replace")
+            if (
+                _looks_like_hls(resp.geturl(), content_type)
+                or _looks_like_hls(url, "")
+                or text.lstrip("\ufeff \t\r\n").startswith("#EXTM3U")
+            ):
+                return _is_valid_m3u8_body(text)
+            return _is_valid_media_body(body, content_type)
     except (urllib.error.URLError, TimeoutError, OSError):
         return False
 
