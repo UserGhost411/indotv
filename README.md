@@ -12,7 +12,7 @@ paste this into your iptv player playlist:
 https://raw.githubusercontent.com/UserGhost411/indotv/main/indotv.m3u
 ```
 
-updates daily around 00:30 WIB through github actions. sometimes it runs a bit late. you can also run it manually from the Actions tab.
+updates daily around 07:00 WIB (Asia/Jakarta, UTC+7) through github actions. sometimes it runs a bit late. you can also run it manually from the Actions tab.
 
 to update it locally, you just need python. no extra packages.
 
